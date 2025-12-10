@@ -1,57 +1,88 @@
 import streamlit as st
 import validators
-
+import re
 from langchain.prompts import PromptTemplate
 from langchain.chains.summarize import load_summarize_chain
 from langchain_groq import ChatGroq
-from langchain.document_loaders import YoutubeLoader, UnstructuredURLLoader
+from langchain_community.document_loaders import UnstructuredURLLoader
+from youtube_transcript_api import YouTubeTranscriptApi
+from langchain.schema import Document
+import yt_dlp
 
 
 
-
-st.set_page_config(page_title="URL and YouTube Video Summarizer", layout="wide")
+st.set_page_config(page_title="URL and YouTube Video Summarizer")
 st.title("🌐 URL and YouTube Video Summarizer")
 st.subheader("Summarize URLs")
 
 
+
+
 with st.sidebar:
-    groq_api_key = st.text_input("Groq API KEY", type="password")
+    groq_api_key = st.text_input("Groq API KEY", value="", type="password")
 
-url=st.text_input("Enter a yt vid or website url")
+url = st.text_input("Enter a yt vid or website url")
 
-# LLM and promptTemplate
-llm = ChatGroq(api_key=groq_api_key, model="Gemma-7b-It")
-
-prompt_template="""
+prompt_template = """
 Prvide a concise summary for the following in 300 words:
 Content: {text}
-
 """
+
 prompt = PromptTemplate(input_variables=["text"], template=prompt_template)
 
+def extract_video_id(url: str):
+    m = re.search(r"(?:v=|\/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
 
-# main work
+
+def get_youtube_data(url: str):
+    vid = extract_video_id(url)
+    if not vid:
+        return None
+    with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    title = info.get("title", "") or ""
+    desc = info.get("description", "") or ""
+    try:
+        transcript = YouTubeTranscriptApi.get_transcript(vid)
+        transcript_text = " ".join([t["text"] for t in transcript])
+    except Exception:
+        transcript_text = ""
+    return f"Title: {title}\n\nDescription:\n{desc}\n\nTranscript:\n{transcript_text}"
+
+
+
+
 if st.button("Summarize"):
-    if not groq_api_key.strip() or url.strip():
+    if not groq_api_key.strip() or not url.strip():
         st.error("Please give all proper information")
     elif not validators.url(url):
         st.error("Enter a valid URL")
-
     else:
         try:
             with st.spinner("Waiting..."):
+                llm = ChatGroq(model="llama-3.1-8b-instant", groq_api_key=groq_api_key)
 
-                if "youtube.com" in url:
-                    loader = YoutubeLoader.from_youtube_url(url, add_video_info=True)
+                if "youtube.com" in url or "youtu.be" in url:
+                    text = get_youtube_data(url)
+                    if not text:
+                        st.error("Could not fetch YouTube data/transcript.")
+                        docs = []
+                    else:
+                        docs = [Document(page_content=text)]
                 else:
-                    loader = UnstructuredURLLoader(urls=[url], ssl_verify=True, headers={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.159 Safari/537.36"})
+                    loader = UnstructuredURLLoader(
+                        urls=[url],
+                        ssl_verify=True,
+                        headers={"User-Agent":"Mozilla/5.0"}
+                    )
+                    docs = loader.load()
 
-                docs = loader.load()
-
-                chain = load_summarize_chain(llm, chain_type="stuff", prompt=prompt)
-                output_summary = chain.invoke(docs)
-
-                st.success(output_summary)
+                if docs:
+                    chain = load_summarize_chain(llm, chain_type="stuff", prompt=prompt)
+                    output = chain.invoke({"input_documents": docs})
+                    st.success(output.get("output_text", "No output_text found"))
 
         except Exception as e:
-            st.exception(f"Exception: {e}")
+            st.error(f"Exception: {e}")
+            st.exception(e)
